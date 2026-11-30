@@ -4,6 +4,39 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`tx <HASH> -c <CHAIN>`: every contract a transaction ran, with its source.** The
+  contracts are listed in call order with their name, how each was entered (`call`,
+  `staticcall`, `delegatecall`, `create`…), their proxy resolution (the implementation's
+  row when it is listed, or a diamond's facet count) and where their verified source came
+  from. `--save <dir>` downloads each verified contract's source into `NN-<Name>/`,
+  numbered in call order; `--flatten` writes one `<NN>-<Name>.flat.sol` per contract, or
+  all of them to stdout without `--save`. Source is fetched as `source` fetches it: the
+  chain's provider order, with Etherscan only when you have configured a key. (This is
+  not 0.2's `tx`, removed in 0.3.0: it lists contracts, not the transaction's details.)
+- The list comes from the first source that answers: your own node (`--rpc <URL>`,
+  `debug_traceTransaction` with callTracer, else `trace_transaction`), the chain's
+  Blockscout raw trace, then public RPCs seen to trace (per-chain table, checked
+  2026-11-30). With no trace, the receipt's contracts are listed (the one called and
+  every event emitter, plus each proxy's implementation), marked **incomplete**. stderr
+  says which source was used and what failed on the way.
+- `tx --json` prints the scan core's tx report (`chain_id`, `hash`, `block`, `from`,
+  `to`, `status`, `source`, `incomplete`, `frames`, `contracts`, `notes`), with
+  `source_host`, and each contract's `resolution` and source `report` added.
+- Only the host of an `--rpc` URL is printed (a key in its path, query or
+  `user:password@` stays out of messages). An `--rpc` for another chain is refused
+  (exit code 2). A traced list is cached once its block is 64 deep.
+
+### Changed
+- Exit code 7 (not found) also covers a transaction no RPC knows.
+
+### Fixed
+- `impl` no longer reports a contract as a `provider-hint` proxy of itself. Etherscan
+  flags some contracts, Uniswap's SwapRouter02 among them, as proxies whose
+  implementation is their own address; that hint is now ignored.
+
 ## [0.3.1]
 
 **This patch release breaks scripts that call `scanevm contract …`.** scanevm only

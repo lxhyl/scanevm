@@ -6,6 +6,9 @@ EVM chains, from Sourcify, Etherscan, Blockscout and Routescan. **No API key nee
 ```sh
 # Fetch USDC's implementation source and save all files locally
 scanevm source 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 -c ethereum --impl --save ./usdc
+
+# Save the source of every contract a transaction ran, in call order
+scanevm tx 0x83c0b609e4ecc02afc6af4bc8d5d54348e2ad82e6af4197a5ed3618afa4cdf54 -c ethereum --save ./tx
 ```
 
 ## Where the source comes from
@@ -26,7 +29,8 @@ network) is noted and the next one is asked. Without an Etherscan key, Etherscan
 skipped and everything else works; `--json` reports what each provider answered.
 
 Chain state (bytecode, proxy storage slots, loupe calls) is read over the chain's public
-RPCs, with Etherscan as the fallback when a key is configured.
+RPCs, with Etherscan as the fallback when a key is configured. Transaction traces come
+from Blockscout or public RPCs that serve them (see [`tx`](#tx--every-contract-a-transaction-ran)).
 
 ## Commands
 
@@ -121,6 +125,58 @@ scanevm facets <DIAMOND> -c <CHAIN> --abi
 Facets are fetched four at a time. For a normal (single-implementation) proxy, use
 `source <ADDR> --impl` instead.
 
+### `tx` — every contract a transaction ran
+
+```sh
+# The contracts in call order: name, how each was entered, proxy → implementation, source
+scanevm tx <TX_HASH> -c <CHAIN>
+
+# Download every verified contract's source, one numbered subdir each (01-<Name>, …)
+scanevm tx <TX_HASH> -c <CHAIN> --save ./tx
+scanevm tx <TX_HASH> -c <CHAIN> --save ./tx --flatten   # one <NN>-<Name>.flat.sol each
+scanevm tx <TX_HASH> -c <CHAIN> --flatten               # all of it to stdout
+
+# Trace over your own node instead
+scanevm tx <TX_HASH> -c <CHAIN> --rpc https://your-node.example/<key>
+```
+
+A LiFi swap on Ethereum (first rows):
+
+```
+#   Depth  Address                                     Name                     Via               Proxy                Source
+1   0      0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE  LiFiDiamond              call              diamond (43 facets)  sourcify (exact)
+2   1      0x02Db8a1c2170AEE6cd17715EcD1c567C9B296E2c  GenericSwapFacetV3       delegatecall                           sourcify (exact)
+3   2      0x6131B5fae19EA4f9D964eAc0408E4408b66337b5  MetaAggregationRouterV2  call                                   etherscan (verified)
+4   2      0xdAC17F958D2ee523a2206206994597C13D831ec7  TetherToken              staticcall, call                       etherscan (verified)
+5   3      0x8F10B468b06c6FD214B65F87778827F7D113f996  —                        call                                   not verified
+…
+11 contracts (in call order), from Blockscout's raw trace (eth.blockscout.com), 33 frames; tx success in block 26525886
+```
+
+A proxy's column points at its implementation's row (`eip1967 → #4`); a diamond lists
+the facets that ran as `delegatecall` rows. Each contract's source is fetched the way
+`source` fetches it. The list of contracts comes from the first of these that answers:
+
+| Source | Where |
+|--------|-------|
+| `--rpc <URL>`: your node's `debug_traceTransaction` (callTracer), else `trace_transaction` | any chain |
+| Blockscout's raw trace | ethereum, optimism, scroll, zksync, celo, cronos, sepolia, optimism-sepolia, base-sepolia |
+| Public RPCs seen to trace (mostly dRPC's free endpoints) | ethereum, polygon, bsc, arbitrum, optimism, base, avalanche, linea, zksync, gnosis, fantom, cronos, monad, sonic, xlayer, hyperevm, plasma, berachain, bsc-testnet, optimism-sepolia, base-sepolia, linea-sepolia |
+| The receipt: the contract called and every event emitter, plus each proxy's implementation | the rest: moonriver, mantle, amoy, arbitrum-sepolia, unlisted chain ids |
+
+blast and blast-sepolia have no working public RPC, so they need `--rpc`. stderr (and
+`--json`) says which source was used and what failed on the way. A receipt-only list is
+marked **incomplete**: contracts the transaction called without emitting an event are
+missing, and a diamond's facets can't be told apart.
+
+Limits: free trace endpoints rate-limit and drop requests at times, and arbitrum's and
+avalanche's only trace recent blocks; the next source is then asked. The proxy column
+is resolved at the latest block, so an implementation upgraded since the transaction
+shows the new one; the trace's `delegatecall` rows show what actually ran. Only the
+host of an `--rpc` URL is ever printed; it is also asked first for the run's other
+chain reads, and one for another chain is refused. A traced list is cached once its
+block is 64 deep.
+
 ### `bytecode` — fetch deployed bytecode
 
 ```sh
@@ -145,6 +201,7 @@ stderr). The shapes are the scan service's, so tools can read either:
 | `impl` | `{target, chain_id, address, status, kind, variant, confidence, implementation, beacon, admin, facets, checked_at}` |
 | `facets` | `{root, resolution, implementations}` — one source report per facet |
 | `bytecode` | `{chain_id, address, codehash, size, delegation, code}` |
+| `tx` | `{chain_id, chain, hash, block, from, to, status, source, source_host, incomplete, frames, contracts, notes}` — each contract has `address`, `depth`, `kinds`, `resolution` (proxies) and `report` (as `source --json`) |
 | `abi` | the ABI array |
 | `chains` | `{chains: [{id, name, title, aliases, testnet, explorer, sources}]}` |
 
@@ -160,7 +217,7 @@ class, so scripts and agents can branch — e.g. retry on `4` but give up on `2`
 | 4 | rate limited (retryable) |
 | 5 | invalid API key |
 | 6 | API error (also: not a proxy / not a diamond) |
-| 7 | not found (no contract code at the address) |
+| 7 | not found (no contract code at the address, or no such transaction) |
 | 8 | contract source not verified |
 
 Environment variables: `ETHERSCAN_API_KEYS` / `ETHERSCAN_API_KEY` (a key or
@@ -178,6 +235,7 @@ mutable the data is:
 | Verified **non-proxy** source and ABI (keyed by the code's hash), bytecode | permanently (immutable) |
 | Source of a contract a provider flags as a **proxy** | **never — always fetched fresh** |
 | Proxy storage slots | 60s |
+| A transaction's traced contract list, once its block is 64 deep | permanently |
 | Unverified results | not cached |
 
 To force a fully live run, pass `--no-cache` (any command) or set `SCANEVM_NO_CACHE=1`:
