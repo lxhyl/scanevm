@@ -27,7 +27,7 @@ use serde::Serialize;
 use crate::chains::{ChainInfo, Provider};
 use crate::diamond::{self, Facets};
 use crate::error::{Result, ScanevmError};
-use crate::fetch::Fetcher;
+use crate::fetch::{Fetcher, Stored};
 use crate::rpc::Reader;
 use crate::util::{checksum, now_rfc3339, to_hex};
 
@@ -147,26 +147,39 @@ pub async fn resolve(
 ) -> Result<Resolution> {
     let address = address.trim().to_ascii_lowercase();
     let detected = detect(reader, &address).await;
-    if matches!(&detected, Ok(r) if r.kind != Kind::None)
-        || matches!(&detected, Err(ScanevmError::NotFound(_)))
-    {
+    if is_settled(&detected) {
         return detected;
     }
     if let Some(f) = fetcher {
         if let Ok(stored) = f.fetch(&address).await.into_source() {
-            let fetched = &stored.fetched;
-            if let Some(h) = fetched.proxy_hint.as_ref().filter(|h| h.is_proxy) {
-                if let Some(imp) = h.implementations.first() {
-                    return Ok(Resolution {
-                        high_confidence: false,
-                        hint_from: Some(fetched.provider),
-                        ..Resolution::with_impl(Kind::ProviderHint, imp)
-                    });
-                }
+            if let Some(r) = from_hint(&stored, &address) {
+                return Ok(r);
             }
         }
     }
     detected
+}
+
+/// The chain gave the answer: a proxy, or no code at all.
+fn is_settled(detected: &Result<Resolution>) -> bool {
+    matches!(detected, Ok(r) if r.kind != Kind::None)
+        || matches!(detected, Err(ScanevmError::NotFound(_)))
+}
+
+/// A provider's proxy hint, low confidence. An implementation that is the
+/// contract itself is no hint (Etherscan reports some routers that way).
+fn from_hint(stored: &Stored, address: &str) -> Option<Resolution> {
+    let fetched = &stored.fetched;
+    let h = fetched.proxy_hint.as_ref().filter(|h| h.is_proxy)?;
+    let imp = h
+        .implementations
+        .iter()
+        .find(|i| !i.eq_ignore_ascii_case(address))?;
+    Some(Resolution {
+        high_confidence: false,
+        hint_from: Some(fetched.provider),
+        ..Resolution::with_impl(Kind::ProviderHint, imp)
+    })
 }
 
 /// Detection over chain reads only.
@@ -391,6 +404,45 @@ pub fn resolve_json(r: &Resolution, chain: &ChainInfo, address: &str) -> Resolve
 mod tests {
     use super::*;
     use crate::rpc::from_hex;
+    use crate::sources::{Compiler, Fetched, ProxyHint, Quality};
+
+    fn hinted(implementations: &[&str]) -> Stored {
+        Stored {
+            fetched: Fetched {
+                provider: Provider::Etherscan,
+                quality: Quality::Verified,
+                similar_to: None,
+                name: "SwapRouter02".into(),
+                language: "solidity".into(),
+                compiler: Compiler::default(),
+                target: None,
+                sources: vec![],
+                abi: None,
+                constructor_args: None,
+                proxy_hint: Some(ProxyHint {
+                    is_proxy: true,
+                    kind: None,
+                    implementations: implementations.iter().map(|s| s.to_string()).collect(),
+                }),
+                deployment: None,
+                license: None,
+                url: String::new(),
+            },
+            codehash: None,
+            fetched_at: String::new(),
+            providers_tried: vec![],
+        }
+    }
+
+    #[test]
+    fn a_hint_pointing_at_the_contract_itself_is_ignored() {
+        let me = "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45";
+        let other = "0x43506849d7c04f9138d1a2050bbf3a0c054402dd";
+        assert!(from_hint(&hinted(&[me]), me).is_none());
+        let r = from_hint(&hinted(&[me, other]), me).unwrap();
+        assert_eq!(r.kind, Kind::ProviderHint);
+        assert_eq!(r.implementation.as_deref(), Some(checksum(other).as_str()));
+    }
 
     #[test]
     fn words_to_addresses() {
