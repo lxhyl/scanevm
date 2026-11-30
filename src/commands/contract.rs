@@ -216,7 +216,7 @@ fn not_a_proxy(address: &str, r: &Resolution) -> ScanevmError {
 
 /// The user's Etherscan client, when a key is configured. Without one,
 /// scanevm uses the keyless providers and public RPCs.
-fn etherscan_client(cfg: &Config, chain: &ChainInfo) -> Option<EtherscanClient> {
+pub(crate) fn etherscan_client(cfg: &Config, chain: &ChainInfo) -> Option<EtherscanClient> {
     let keys = cfg.keys();
     (!keys.is_empty()).then(|| EtherscanClient::new(keys, chain.chain_id))
 }
@@ -358,7 +358,7 @@ fn truncate_hex(s: &str) -> String {
     }
 }
 
-fn flatten_files(files: &[(String, String)]) -> String {
+pub(crate) fn flatten_files(files: &[(String, String)]) -> String {
     let mut out = String::new();
     for (path, content) in files {
         out.push_str(&format!("// === {path} ===\n"));
@@ -372,6 +372,14 @@ fn flatten_files(files: &[(String, String)]) -> String {
 }
 
 fn save_file(base_dir: &Path, relative_path: &str, content: &str) -> Result<()> {
+    let full_path = write_file(base_dir, relative_path, content)?;
+    println!("Saved: {}", full_path.display());
+    Ok(())
+}
+
+/// Write `content` to `relative_path` under `base_dir`, creating directories;
+/// returns the path written.
+pub(crate) fn write_file(base_dir: &Path, relative_path: &str, content: &str) -> Result<PathBuf> {
     // Paths are sanitized before they get here (see `util::sanitize_rel_path`);
     // refuse anything that would still escape the target directory.
     let candidate = Path::new(relative_path);
@@ -389,8 +397,7 @@ fn save_file(base_dir: &Path, relative_path: &str, content: &str) -> Result<()> 
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&full_path, content)?;
-    println!("Saved: {}", full_path.display());
-    Ok(())
+    Ok(full_path)
 }
 
 /// The ABI of a fetched source set, compact JSON.

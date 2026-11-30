@@ -10,6 +10,8 @@ mod output;
 mod proxy;
 mod rpc;
 mod sources;
+mod trace;
+mod tx;
 mod util;
 
 use clap::{Parser, Subcommand};
@@ -17,7 +19,7 @@ use colored::Colorize;
 use config::Config;
 use error::Result;
 
-use commands::{chains::ChainsArgs, config::ConfigArgs, contract::ContractCommand};
+use commands::{chains::ChainsArgs, config::ConfigArgs, contract::ContractCommand, tx::TxArgs};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,7 +48,7 @@ Exit codes:
   4  rate limited (retryable)
   5  invalid API key
   6  API error
-  7  not found (no contract code at the address)
+  7  not found (no contract code at the address, or no such transaction)
   8  contract source not verified
 
 Source comes from Sourcify, Etherscan, Blockscout and Routescan, in each chain's
@@ -60,6 +62,14 @@ Env: ETHERSCAN_API_KEYS (comma-separated pool), ETHERSCAN_API_KEY, SCANEVM_NO_CA
 enum Commands {
     #[command(flatten)]
     Contract(ContractCommand),
+    /// List the contracts a transaction ran, in call order, and download their source
+    ///
+    /// The call trace comes from your --rpc if given, else the chain's Blockscout
+    /// raw trace, else a public RPC known to trace. With none of those, the
+    /// receipt's contracts are listed (the one called and every event emitter)
+    /// and the list is marked incomplete. Each contract's source is fetched as
+    /// `source` does.
+    Tx(TxArgs),
     /// List supported chains
     Chains(ChainsArgs),
     /// Configure the optional Etherscan API key(s) and defaults
@@ -80,6 +90,7 @@ async fn main() {
 async fn run(command: Commands, cfg: &Config) -> Result<()> {
     match command {
         Commands::Contract(cmd) => commands::contract::run(&cmd, cfg).await,
+        Commands::Tx(args) => commands::tx::run(&args, cfg).await,
         Commands::Chains(args) => commands::chains::run(&args, cfg).await,
         Commands::Config(args) => commands::config::run(&args, cfg).await,
     }

@@ -55,7 +55,7 @@ impl ScanevmError {
     /// | 4    | rate limited (retryable)                              |
     /// | 5    | invalid API key (auth)                                |
     /// | 6    | other upstream API error                              |
-    /// | 7    | not found (no contract code at the address)           |
+    /// | 7    | not found (no contract code, or no such transaction)  |
     /// | 8    | contract source not verified                          |
     /// | 9    | local I/O error                                       |
     /// | 70   | internal data/decoding error                          |

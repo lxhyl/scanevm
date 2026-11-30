@@ -553,6 +553,140 @@ pub static CHAINS: &[ChainInfo] = &[
     ),
 ];
 
+/// Where `tx` can trace a chain's transactions without a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceSources {
+    /// A Blockscout instance whose `raw-trace` answers API clients.
+    pub blockscout: Option<&'static str>,
+    /// Public RPCs seen to answer `debug_traceTransaction` (callTracer) or
+    /// `trace_transaction`, tried in order.
+    pub rpc: &'static [&'static str],
+}
+
+/// Keyless trace sources per chain id, Blockscout first. Checked 2026-11-30
+/// against a contract-call transaction ~20 and ~200k blocks old on each chain.
+/// Most public RPCs refuse trace methods (not whitelisted, paid plan, archive
+/// token); dRPC's free endpoints trace most chains but rate-limit and drop
+/// requests at times, and arbitrum's and avalanche's only trace recent blocks.
+/// Blockscout's instances for polygon, arbitrum, base, gnosis and
+/// arbitrum-sepolia answer API clients with a Cloudflare challenge, so they are
+/// left out. No keyless trace answered for moonriver, mantle, amoy or
+/// arbitrum-sepolia, and blast / blast-sepolia have no public RPC: those fall
+/// back to the receipt (or need `--rpc`).
+static TRACE: &[(u64, TraceSources)] = &[
+    // ---- mainnets ----
+    (
+        1,
+        trace(
+            Some("https://eth.blockscout.com"),
+            &["https://eth.drpc.org"],
+        ),
+    ),
+    (137, trace(None, &["https://polygon.drpc.org"])),
+    (56, trace(None, &["https://bsc.drpc.org"])),
+    (42161, trace(None, &["https://arbitrum.drpc.org"])),
+    (
+        10,
+        trace(
+            Some("https://explorer.optimism.io"),
+            &["https://optimism.drpc.org"],
+        ),
+    ),
+    (8453, trace(None, &["https://base.drpc.org"])),
+    (43114, trace(None, &["https://avalanche.drpc.org"])),
+    (
+        59144,
+        trace(None, &["https://rpc.linea.build", "https://linea.drpc.org"]),
+    ),
+    (534352, trace(Some("https://scroll.blockscout.com"), &[])),
+    (
+        324,
+        trace(
+            Some("https://zksync.blockscout.com"),
+            &["https://mainnet.era.zksync.io"],
+        ),
+    ),
+    (42220, trace(Some("https://celo.blockscout.com"), &[])),
+    (
+        100,
+        trace(
+            None,
+            &["https://rpc.gnosischain.com", "https://gnosis.drpc.org"],
+        ),
+    ),
+    (
+        250,
+        trace(
+            None,
+            &["https://rpcapi.fantom.network", "https://fantom.drpc.org"],
+        ),
+    ),
+    (
+        25,
+        trace(
+            Some("https://cronos.blockscout.com"),
+            &["https://cronos.drpc.org"],
+        ),
+    ),
+    (
+        143,
+        trace(None, &["https://rpc.monad.xyz", "https://rpc1.monad.xyz"]),
+    ),
+    (146, trace(None, &["https://rpc.soniclabs.com"])),
+    (196, trace(None, &["https://xlayer.drpc.org"])),
+    (999, trace(None, &["https://hyperliquid.drpc.org"])),
+    (9745, trace(None, &["https://rpc.plasma.to"])),
+    (80094, trace(None, &["https://berachain.drpc.org"])),
+    // ---- testnets ----
+    (
+        11155111,
+        trace(Some("https://eth-sepolia.blockscout.com"), &[]),
+    ),
+    (97, trace(None, &["https://bsc-testnet.drpc.org"])),
+    (
+        11155420,
+        trace(
+            Some("https://optimism-sepolia.blockscout.com"),
+            &[
+                "https://optimism-sepolia.drpc.org",
+                "https://optimism-sepolia-rpc.publicnode.com",
+            ],
+        ),
+    ),
+    (
+        84532,
+        trace(
+            Some("https://base-sepolia.blockscout.com"),
+            &[
+                "https://base-sepolia-rpc.publicnode.com",
+                "https://base-sepolia.drpc.org",
+            ],
+        ),
+    ),
+    (
+        59141,
+        trace(
+            None,
+            &[
+                "https://rpc.sepolia.linea.build",
+                "https://linea-sepolia.drpc.org",
+            ],
+        ),
+    ),
+];
+
+const fn trace(blockscout: Option<&'static str>, rpc: &'static [&'static str]) -> TraceSources {
+    TraceSources { blockscout, rpc }
+}
+
+/// The keyless trace sources for `chain` (none for a chain not in the table).
+pub fn trace_sources(chain: &ChainInfo) -> TraceSources {
+    TRACE
+        .iter()
+        .find(|(id, _)| *id == chain.chain_id)
+        .map_or(trace(None, &[]), |(_, t)| *t)
+}
+
 /// Resolve a chain name, alias, decimal id or `0x` hex id. A numeric id that
 /// isn't in the table still works, with [`DEFAULT_SOURCES`] and no RPCs.
 pub fn resolve_chain(input: &str) -> Result<ChainInfo> {
@@ -633,6 +767,22 @@ mod tests {
     fn resolve_unknown() {
         assert!(resolve_chain("notachain").is_err());
         assert!(resolve_chain("0").is_err());
+    }
+
+    #[test]
+    fn trace_sources_are_for_listed_chains() {
+        for (id, t) in TRACE {
+            assert!(
+                CHAINS.iter().any(|c| c.chain_id == *id),
+                "trace sources for unlisted chain {id}"
+            );
+            assert!(
+                t.blockscout.is_some() || !t.rpc.is_empty(),
+                "chain {id}: empty trace entry"
+            );
+        }
+        let unlisted = resolve_chain("7777777").unwrap();
+        assert_eq!(trace_sources(&unlisted), trace(None, &[]));
     }
 
     #[test]

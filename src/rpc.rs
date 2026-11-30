@@ -49,6 +49,8 @@ pub struct Logs {
 pub struct Reader<'a> {
     http: reqwest::Client,
     chain: ChainInfo,
+    /// The user's own RPC (`tx --rpc`) when given, then the chain's public RPCs.
+    endpoints: Vec<String>,
     etherscan: Option<&'a EtherscanClient>,
     cache: Cache,
 }
@@ -58,6 +60,18 @@ pub struct Reader<'a> {
 enum Answer {
     Result(Value),
     RpcError(String),
+}
+
+/// What one endpoint made of a request.
+enum Reply {
+    Result(Value),
+    RpcError {
+        status: u16,
+        message: String,
+    },
+    /// It couldn't answer (transport trouble, not JSON-RPC); the message names
+    /// the host only.
+    Failed(String),
 }
 
 impl<'a> Reader<'a> {
@@ -72,8 +86,83 @@ impl<'a> Reader<'a> {
         Self {
             http,
             chain,
+            endpoints: chain.rpc.iter().map(|u| u.to_string()).collect(),
             etherscan: etherscan.filter(|_| etherscan_serves(&chain)),
             cache: Cache::new(no_cache),
+        }
+    }
+
+    /// Ask `url` (the user's own RPC) before the chain's public RPCs.
+    pub fn with_rpc(mut self, url: Option<&str>) -> Self {
+        if let Some(u) = url {
+            self.endpoints.retain(|e| e != u);
+            self.endpoints.insert(0, u.to_string());
+        }
+        self
+    }
+
+    /// The latest block number.
+    pub async fn block_number(&self) -> Result<u64> {
+        let v = self.read("eth_blockNumber", json!([]), "").await?;
+        v.as_str()
+            .map(hex_to_u64)
+            .ok_or_else(|| bad_answer("eth_blockNumber"))
+    }
+
+    /// The receipt of transaction `hash`. `Ok(None)` when the endpoints that
+    /// answered don't know it (another chain, not mined yet, or pruned); a node
+    /// that doesn't know it says nothing about the next, so all are asked.
+    pub async fn receipt(&self, hash: &str) -> Result<Option<Value>> {
+        let body = rpc_body("eth_getTransactionReceipt", json!([hash]));
+        let mut answered = false;
+        let mut last = format!("no public RPC listed for {}", self.chain.label());
+        for url in &self.endpoints {
+            match self.post(url, &body, None).await {
+                Reply::Result(v) if v.is_object() => return Ok(Some(v)),
+                Reply::Result(_) => answered = true,
+                Reply::RpcError { message, .. } => last = format!("{}: {message}", host(url)),
+                Reply::Failed(m) => last = m,
+            }
+        }
+        if let Some(es) = self.etherscan {
+            let params = format!(r#"{{"txhash":"{hash}"}}"#);
+            match es
+                .proxy::<Value>("eth_getTransactionReceipt", &params)
+                .await
+            {
+                Ok(v) if v.is_object() => return Ok(Some(v)),
+                Ok(_) => answered = true,
+                Err(e) => last = format!("etherscan: {}", bare(&e)),
+            }
+        }
+        if answered {
+            Ok(None)
+        } else {
+            Err(ScanevmError::Network(last))
+        }
+    }
+
+    /// One JSON-RPC call to `url` alone, for methods only some nodes serve
+    /// (traces) and the user's own RPC. A JSON-RPC error is an `ApiError`;
+    /// trouble reaching the node is a `Network` error. Messages name the host,
+    /// never the URL (it may carry a key).
+    pub async fn call_at(
+        &self,
+        url: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        match self
+            .post(url, &rpc_body(method, params), Some(timeout))
+            .await
+        {
+            Reply::Result(v) => Ok(v),
+            Reply::RpcError { message, .. } => Err(ScanevmError::ApiError(format!(
+                "{}: {method}: {message}",
+                host(url)
+            ))),
+            Reply::Failed(m) => Err(ScanevmError::Network(m)),
         }
     }
 
@@ -192,44 +281,62 @@ impl<'a> Reader<'a> {
     /// (or there are none). With `final_errors`, a node's JSON-RPC error (a
     /// revert) is the answer; without, the next node is asked.
     async fn rpc(&self, method: &str, params: Value, final_errors: bool) -> Result<Answer> {
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let body = rpc_body(method, params);
         let mut last = format!("no public RPC listed for {}", self.chain.label());
-        for url in self.chain.rpc {
-            let host = host(url);
-            let resp = match self.http.post(*url).json(&body).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    last = format!("{host}: {}", ScanevmError::from_http(e));
-                    continue;
+        for url in &self.endpoints {
+            match self.post(url, &body, None).await {
+                Reply::Result(r) => return Ok(Answer::Result(r)),
+                Reply::RpcError { status, message } => {
+                    if !final_errors || is_endpoint_trouble(status, &message) {
+                        last = format!("{}: {message}", host(url));
+                        continue;
+                    }
+                    return Ok(Answer::RpcError(message));
                 }
-            };
-            let status = resp.status();
-            let text = match resp.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    last = format!("{host}: {}", ScanevmError::from_http(e));
-                    continue;
-                }
-            };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                last = format!("{host}: HTTP {} (not JSON-RPC)", status.as_u16());
-                continue;
-            };
-            if let Some(r) = v.get("result") {
-                return Ok(Answer::Result(r.clone()));
+                Reply::Failed(m) => last = m,
             }
-            let msg = v["error"]["message"]
-                .as_str()
-                .unwrap_or("unknown error")
-                .to_string();
-            if !final_errors || is_endpoint_trouble(status.as_u16(), &msg) {
-                last = format!("{host}: {msg}");
-                continue;
-            }
-            return Ok(Answer::RpcError(msg));
         }
         Err(ScanevmError::Network(last))
     }
+
+    /// POST one JSON-RPC request to one endpoint.
+    async fn post(&self, url: &str, body: &Value, timeout: Option<Duration>) -> Reply {
+        let host = host(url);
+        let mut req = self.http.post(url).json(body);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return Reply::Failed(format!("{host}: {}", bare(&ScanevmError::from_http(e))))
+            }
+        };
+        let status = resp.status();
+        let text = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                return Reply::Failed(format!("{host}: {}", bare(&ScanevmError::from_http(e))))
+            }
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            return Reply::Failed(format!("{host}: HTTP {} (not JSON-RPC)", status.as_u16()));
+        };
+        if let Some(r) = v.get("result") {
+            return Reply::Result(r.clone());
+        }
+        Reply::RpcError {
+            status: status.as_u16(),
+            message: v["error"]["message"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_string(),
+        }
+    }
+}
+
+fn rpc_body(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
 }
 
 /// Whether Etherscan's API covers this chain (listed with it, or not in the
@@ -288,7 +395,7 @@ async fn etherscan_logs(es: &EtherscanClient, address: &str, topic0: &str) -> Re
 }
 
 /// An error's message without its "Network error:" style prefix, for nesting.
-fn bare(e: &ScanevmError) -> String {
+pub fn bare(e: &ScanevmError) -> String {
     match e {
         ScanevmError::Network(m) | ScanevmError::ApiError(m) => m.clone(),
         other => other.to_string(),
@@ -303,10 +410,12 @@ fn bad_answer(method: &str) -> ScanevmError {
     ScanevmError::ApiError(format!("{method}: unexpected answer"))
 }
 
-/// The host of an RPC URL, for messages (URLs may carry keys in their path).
-fn host(url: &str) -> &str {
+/// The host of an RPC URL, for messages (URLs may carry keys in their path,
+/// query or `user:password@`).
+pub fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    rest.split(['/', '?']).next().unwrap_or(rest)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.rsplit_once('@').map_or(authority, |(_, h)| h)
 }
 
 /// Decode `0x`-hex (or bare hex) into bytes; `None` if malformed.
@@ -351,6 +460,22 @@ mod tests {
     fn host_hides_paths() {
         assert_eq!(host("https://rpc.example.org/v1/SECRET"), "rpc.example.org");
         assert_eq!(host("https://bsc.example:8545"), "bsc.example:8545");
+        assert_eq!(host("https://user:SECRET@node.example/x"), "node.example");
+        assert_eq!(host("https://node.example?key=SECRET"), "node.example");
+    }
+
+    #[test]
+    fn the_users_rpc_goes_first() {
+        let chain = resolve_chain("ethereum").unwrap();
+        let r = Reader::new(chain, None, true).with_rpc(Some("https://eth.drpc.org"));
+        assert_eq!(r.endpoints[0], "https://eth.drpc.org");
+        assert_eq!(
+            r.endpoints.len(),
+            chain.rpc.len(),
+            "a listed RPC isn't asked twice"
+        );
+        let none = Reader::new(chain, None, true).with_rpc(None);
+        assert_eq!(none.endpoints, chain.rpc);
     }
 
     #[test]

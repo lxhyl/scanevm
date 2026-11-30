@@ -160,6 +160,23 @@ pub async fn resolve(
     detected
 }
 
+/// [`resolve`] for a contract whose source was already fetched (`stored`, if
+/// it is verified), so it isn't fetched again.
+pub async fn resolve_given(
+    reader: &Reader<'_>,
+    stored: Option<&Stored>,
+    address: &str,
+) -> Result<Resolution> {
+    let address = address.trim().to_ascii_lowercase();
+    let detected = detect(reader, &address).await;
+    if is_settled(&detected) {
+        return detected;
+    }
+    stored
+        .and_then(|s| from_hint(s, &address))
+        .map_or(detected, Ok)
+}
+
 /// The chain gave the answer: a proxy, or no code at all.
 fn is_settled(detected: &Result<Resolution>) -> bool {
     matches!(detected, Ok(r) if r.kind != Kind::None)
